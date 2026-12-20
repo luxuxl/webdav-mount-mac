@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -151,6 +152,18 @@ func (f *mirrorFS) clearDirty(v string) {
 	os.Remove(f.metaPath(v))
 }
 
+// noReaddirCache wraps CachingHandler but disables its READDIR verifier cache.
+// go-nfs otherwise serves READDIR from an in-memory verifier cache without ever
+// calling our ReadDir, so the TTL refresh logic would never run. Keeping the
+// embedded CachingHandler preserves file-handle caching; only the directory
+// listing verifier is neutralized.
+type noReaddirCache struct {
+	*nfshelpers.CachingHandler
+}
+
+func (n *noReaddirCache) VerifierFor(path string, contents []fs.FileInfo) uint64     { return 0 }
+func (n *noReaddirCache) DataForVerifier(path string, verifier uint64) []fs.FileInfo { return nil }
+
 // xmlEscape escapes a string for embedding in an XML plist element.
 func xmlEscape(s string) string {
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&apos;")
@@ -233,6 +246,14 @@ func (f *mirrorFS) listDir(v string) error {
 		if e.IsDir() {
 			subdirs = append(subdirs, key(path.Join(v, e.Name())))
 		}
+	}
+
+	// Sync the directory's OWN mtime from remote. macOS NFS client caches
+	// READDIR results and only re-issues them when the directory mtime changes.
+	// Without this, remote additions by other devices are invisible: the local
+	// placeholder dir keeps a stale mtime, so the client never asks again.
+	if di, e := f.client.Stat(f.remote(v)); e == nil {
+		os.Chtimes(f.local(v), di.ModTime(), di.ModTime())
 	}
 
 	wasLoaded := f.loaded[v]
@@ -1067,7 +1088,7 @@ func main() {
 		go fs.warmup(*warmupDepth)
 	}
 
-	cacheHandler := nfshelpers.NewCachingHandler(nfshelpers.NewNullAuthHandler(fs), 1024)
+	cacheHandler := &noReaddirCache{CachingHandler: nfshelpers.NewCachingHandler(nfshelpers.NewNullAuthHandler(fs), 1024).(*nfshelpers.CachingHandler)}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatalf("listen: %v", err)

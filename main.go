@@ -55,6 +55,8 @@ type mirrorFS struct {
 	metaDir   string // dirty markers live OUTSIDE the exported cache tree
 	mu        sync.Mutex
 	loaded    map[string]bool      // dirs whose listing has been fetched
+	listedAt  map[string]time.Time // when a dir was last listed from remote (TTL refresh)
+	dirTTL    time.Duration        // 0 disables refresh
 	sizeHint  map[string]int64     // remote size for unfetched placeholders
 	pending   map[string]bool      // true = local sparse placeholder, content NOT downloaded yet
 	dirty     map[string]time.Time // path -> last modification time (unsynced)
@@ -79,7 +81,7 @@ func (f *mirrorFS) checkGone(err error) {
 	}()
 }
 
-func newMirrorFS(client *gowebdav.Client, root, cache string) *mirrorFS {
+func newMirrorFS(client *gowebdav.Client, root, cache string, dirTTL time.Duration) *mirrorFS {
 	os.MkdirAll(cache, 0755)
 	// Meta dir is a SIBLING of the cache root (outside the exported tree), so
 	// dirty markers are never exposed through the mounted volume.
@@ -87,9 +89,10 @@ func newMirrorFS(client *gowebdav.Client, root, cache string) *mirrorFS {
 	os.MkdirAll(metaDir, 0755)
 	f := &mirrorFS{
 		client: client, root: root, cache: cache, metaDir: metaDir,
-		loaded: map[string]bool{}, sizeHint: map[string]int64{},
-		pending: map[string]bool{},
-		dirty:   map[string]time.Time{}, uploading: map[string]bool{},
+		loaded: map[string]bool{}, listedAt: map[string]time.Time{}, dirTTL: dirTTL,
+		sizeHint: map[string]int64{},
+		pending:  map[string]bool{},
+		dirty:    map[string]time.Time{}, uploading: map[string]bool{},
 		stop: make(chan struct{}),
 	}
 	// Clean leftovers from old versions: partial downloads and .dirty markers
@@ -193,16 +196,24 @@ func (f *mirrorFS) remote(v string) string {
 	return strings.TrimSuffix(f.root, "/") + "/" + v
 }
 
-// listDir lists a remote directory once and creates local placeholders.
+// listDir lists a remote directory and reconciles the local mirror with it.
+// On first call it builds placeholders; on TTL expiry it re-lists and applies
+// an incremental diff so changes made by OTHER devices become visible:
+//   - remote new       -> create sparse placeholder
+//   - remote deleted   -> remove local entry (never remove dirty files)
+//   - remote changed   -> refresh size/mtime; re-mark downloaded content stale
+//
 // It does NOT trigger further prefetch of child directories.
 func (f *mirrorFS) listDir(v string) error {
 	v = key(v)
 	f.mu.Lock()
 	if f.loaded[v] {
-		f.mu.Unlock()
-		return nil
+		// Already listed. Refresh only if TTL expired.
+		if f.dirTTL <= 0 || (f.loaded[v] && time.Since(f.listedAt[v]) < f.dirTTL) {
+			f.mu.Unlock()
+			return nil
+		}
 	}
-	f.loaded[v] = true
 	f.mu.Unlock()
 
 	entries, err := f.client.ReadDir(f.remote(v))
@@ -210,39 +221,123 @@ func (f *mirrorFS) listDir(v string) error {
 		f.checkGone(err)
 		return err
 	}
+
+	// Build the set of names the remote currently has (junk filtered).
+	remote := map[string]os.FileInfo{}
 	var subdirs []string
 	for _, e := range entries {
 		if isJunk(e.Name()) {
-			continue // skip macOS metadata files from remote listings
+			continue
 		}
-		child := key(path.Join(v, e.Name()))
+		remote[e.Name()] = e
+		if e.IsDir() {
+			subdirs = append(subdirs, key(path.Join(v, e.Name())))
+		}
+	}
+
+	wasLoaded := f.loaded[v]
+	f.mu.Lock()
+	f.loaded[v] = true
+	f.listedAt[v] = time.Now()
+	f.mu.Unlock()
+
+	// Reconcile local entries against remote.
+	localEntries, _ := os.ReadDir(f.local(v))
+	localNames := map[string]bool{}
+	for _, le := range localEntries {
+		if isJunk(le.Name()) {
+			continue
+		}
+		localNames[le.Name()] = true
+		re, exists := remote[le.Name()]
+		child := key(path.Join(v, le.Name()))
+		lp := f.local(child)
+		if !exists {
+			// Remote deleted it. Do not delete locally-modified files.
+			f.mu.Lock()
+			dirty := false
+			if _, ok := f.dirty[child]; ok {
+				dirty = true
+			}
+			f.mu.Unlock()
+			if !dirty && !wasLoaded {
+				// only remove on a refresh pass; on first load local dirs are
+				// ours from warmup, so keep conservative behavior there too
+				os.RemoveAll(lp)
+			} else if !dirty && wasLoaded {
+				os.RemoveAll(lp)
+			}
+			continue
+		}
+		// Directory vs file type change -> replace local entry.
+		if re.IsDir() != le.IsDir() {
+			os.RemoveAll(lp)
+			if re.IsDir() {
+				os.MkdirAll(lp, 0755)
+			} else {
+				sp, _ := os.Create(lp)
+				if sp != nil {
+					sp.Truncate(re.Size())
+					sp.Close()
+					os.Chtimes(lp, re.ModTime(), re.ModTime())
+				}
+			}
+			continue
+		}
+		if re.IsDir() {
+			continue
+		}
+		// File: check if remote metadata differs from what we have cached.
+		f.mu.Lock()
+		hint, hasHint := f.sizeHint[child]
+		_, dirty := f.dirty[child]
+		f.mu.Unlock()
+		changed := !hasHint || hint != re.Size()
+		if !changed {
+			// compare mtime (remote modtime vs local placeholder mtime)
+			if li, e := os.Stat(lp); e == nil && !li.ModTime().Equal(re.ModTime()) {
+				changed = true
+			}
+		}
+		if changed && !dirty {
+			// Remote file changed. If we had downloaded it, discard local
+			// content and re-mark as pending so next read re-fetches.
+			os.Remove(lp)
+			sp, e := os.Create(lp)
+			if e == nil {
+				sp.Truncate(re.Size())
+				sp.Close()
+				os.Chtimes(lp, re.ModTime(), re.ModTime())
+			}
+			f.mu.Lock()
+			f.sizeHint[child] = re.Size()
+			f.pending[child] = true
+			f.mu.Unlock()
+		}
+	}
+	// Create placeholders for remote entries missing locally.
+	for name, e := range remote {
+		if localNames[name] {
+			continue
+		}
+		child := key(path.Join(v, name))
 		lp := f.local(child)
 		if e.IsDir() {
 			os.MkdirAll(lp, 0755)
-			subdirs = append(subdirs, child)
-			// Mark children as known (not yet listed) so Stat/OpenFile don't
-			// re-fetch the parent just because a child directory was touched.
-			// We track "listed" separately in loaded; here just ensure an entry
-			// exists so attr lookups are served from the local placeholder.
 			f.mu.Lock()
-			f.loaded[child] = false // content not listed yet, but it exists
+			f.loaded[child] = false // exists, content not listed yet
 			f.mu.Unlock()
 		} else {
-			if _, err := os.Lstat(lp); os.IsNotExist(err) {
-				os.MkdirAll(filepath.Dir(lp), 0755)
-				// Create a SPARSE placeholder: logical size = remote size, but
-				// no data downloaded (occupies ~0 bytes on disk). This makes
-				// ls -l / Finder show the correct size without fetching content.
-				sp, err := os.Create(lp)
-				if err == nil {
-					sp.Truncate(e.Size()) // sparse; allocates no blocks
-					sp.Close()
-					os.Chtimes(lp, e.ModTime(), e.ModTime())
-				}
+			os.MkdirAll(filepath.Dir(lp), 0755)
+			sp, err := os.Create(lp)
+			if err == nil {
+				sp.Truncate(e.Size())
+				sp.Close()
+				os.Chtimes(lp, e.ModTime(), e.ModTime())
 			}
 			f.mu.Lock()
 			f.sizeHint[child] = e.Size()
-			f.pending[child] = true // content not downloaded yet
+			f.pending[child] = true
 			f.mu.Unlock()
 		}
 	}
@@ -674,6 +769,7 @@ func (f *mirrorFS) Chroot(v string) (billy.Filesystem, error) {
 	nf := *f
 	nf.cache = f.local(v)
 	nf.loaded = map[string]bool{}
+	nf.listedAt = map[string]time.Time{}
 	return &nf, nil
 }
 
@@ -815,6 +911,7 @@ func main() {
 
 	listen := flag.String("listen", "127.0.0.1:52199", "NFS listen address")
 	warmupDepth := flag.Int("warmup-depth", 3, "directory levels to pre-list in background on startup (0 disables)")
+	dirTTLSec := flag.Int("dir-cache-ttl", 30, "seconds before re-listing a directory to pick up remote changes (0 disables refresh)")
 	insecure := flag.Bool("insecure", false, "skip TLS verification")
 	cacheDir := flag.String("cache", "", "local cache dir (default ~/.webdav-mount/cache)")
 	noHosts := flag.Bool("no-hosts", false, "don't touch /etc/hosts (server shows as localhost)")
@@ -952,7 +1049,7 @@ func main() {
 	client.SetTransport(baseTransport)
 	client.SetTimeout(60 * time.Second)
 
-	fs := newMirrorFS(client, *remotePath, *cacheDir)
+	fs := newMirrorFS(client, *remotePath, *cacheDir, time.Duration(*dirTTLSec)*time.Second)
 	if _, err := fs.client.Stat(fs.remote("/")); err != nil {
 		log.Fatalf("WebDAV root unreachable: %v", err)
 	}
@@ -980,7 +1077,7 @@ func main() {
 	fmt.Printf("  volume name (Finder) : %s\n", volumeName)
 	fmt.Printf("  remote path (root)   : %s\n", *remotePath)
 	fmt.Printf("  mount point          : %s\n", mountPoint)
-	fmt.Printf("mount: sudo mount_nfs -o vers=3,tcp,port=%s,mountport=%s,nolocks,soft,timeo=50,retrans=3 %s:/ '%s'\n",
+	fmt.Printf("mount: sudo mount_nfs -o vers=3,tcp,port=%s,mountport=%s,nolocks,soft,timeo=50,retrans=3,acdirmin=0,acdirmax=0,acregmin=0,acregmax=0 %s:/ '%s'\n",
 		portOf(*listen), portOf(*listen), *serverName, mountPoint)
 
 	go autoMount(*serverName, *listen, mountPoint)
@@ -1028,7 +1125,7 @@ func autoMount(name, listen, mp string) {
 	os.MkdirAll(mp, 0755)
 	port := portOf(listen)
 	out, err := exec.Command("mount_nfs", "-o",
-		fmt.Sprintf("vers=3,tcp,port=%s,mountport=%s,nolocks,soft,timeo=50,retrans=3", port, port),
+		fmt.Sprintf("vers=3,tcp,port=%s,mountport=%s,nolocks,soft,timeo=50,retrans=3,acdirmin=0,acdirmax=0,acregmin=0,acregmax=0", port, port),
 		name+":/", mp).CombinedOutput()
 	if err != nil {
 		log.Printf("mount failed: %v %s", err, out)

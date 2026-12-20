@@ -88,6 +88,7 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 | `-no-hosts` | false | 不改 hosts（侧栏显示 localhost）|
 | `-listen` | `127.0.0.1:52199` | NFS 监听地址 |
 | `-warmup-depth` | `3` | 启动时后台预列的目录层级（0 关闭；越大冷进入越快但启动预热久）|
+| `-dir-cache-ttl` | `30` | 目录缓存刷新间隔（秒）。打开文件夹时若缓存超时会重新列远端，从而看到其他设备的改动；0 关闭刷新 |
 | `-install-login` | false | 用当前参数安装一个开机自启的 LaunchDaemon，然后退出（需 sudo）|
 | `-uninstall-login` | false | 卸载当前卷对应的 LaunchDaemon，然后退出（需 sudo）|
 | `-cache` | `~/.webdav-mount/cache` | 本地镜像缓存目录（建议指定 `/tmp/<名>` 避免占用家目录）|
@@ -98,7 +99,7 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 ## 已知限制
 
 - 写入是延迟同步：写完本地可读，远端约 1.5s 后同步；发 SIGTERM 可触发强制同步
-- 远端文件被**外部修改**后本地缓存不感知（单客户端场景无影响）
+- 远端被其他设备改动后，本地在 `-dir-cache-ttl`（默认 30 秒）内可能仍是旧内容；打开文件夹触发刷新后可见。直接对已缓存文件 `cat` 不触发刷新（Finder 浏览一定会列目录，故无影响）
 - 无并发冲突检测：多客户端同改一文件以最后 PUT 为准
 - 缓存占用本地磁盘（约等于访问过的文件总量）
 - 不支持符号链接（WebDAV 无标准符号链接语义）

@@ -55,6 +55,7 @@ type mirrorFS struct {
 	cache     string
 	metaDir   string // dirty markers live OUTSIDE the exported cache tree
 	mu        sync.Mutex
+	listMu    sync.Mutex           // serializes listDir (low-frequency; prevents map races)
 	loaded    map[string]bool      // dirs whose listing has been fetched
 	listedAt  map[string]time.Time // when a dir was last listed from remote (TTL refresh)
 	dirTTL    time.Duration        // 0 disables refresh
@@ -218,6 +219,8 @@ func (f *mirrorFS) remote(v string) string {
 //
 // It does NOT trigger further prefetch of child directories.
 func (f *mirrorFS) listDir(v string) error {
+	f.listMu.Lock()
+	defer f.listMu.Unlock()
 	v = key(v)
 	f.mu.Lock()
 	if f.loaded[v] {

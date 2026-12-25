@@ -611,29 +611,32 @@ func (f *mirrorFS) OpenFile(v string, flag int, perm os.FileMode) (billy.File, e
 	}
 	lp := f.local(v)
 	os.MkdirAll(filepath.Dir(lp), 0755)
-	// If not in cache at all (e.g. direct access without a prior listing),
-	// stat remote and create a sparse placeholder + pending marker.
-	if _, err := os.Lstat(lp); os.IsNotExist(err) {
-		rinfo, serr := f.client.Stat(f.remote(v))
-		if serr != nil {
-			f.checkGone(serr)
-		}
-		if serr == nil && !rinfo.IsDir() {
-			sp, _ := os.Create(lp)
-			if sp != nil {
-				sp.Truncate(rinfo.Size())
-				sp.Close()
-				os.Chtimes(lp, rinfo.ModTime(), rinfo.ModTime())
-			}
-			f.mu.Lock()
-			f.sizeHint[v] = rinfo.Size()
-			f.pending[v] = true
-			f.mu.Unlock()
-		}
-	}
 	// Keep the ORIGINAL flag for read/write detection; masking below must not
 	// turn O_RDONLY into O_CREATE (that would falsely mark reads as writes).
 	origFlag := flag
+	// Only read opens need a remote probe (to build a sparse placeholder).
+	// For write opens, a remote STAT per new file would add one full RTT to
+	// every create — writes are local-first and synced asynchronously anyway.
+	if origFlag == os.O_RDONLY {
+		if _, err := os.Lstat(lp); os.IsNotExist(err) {
+			rinfo, serr := f.client.Stat(f.remote(v))
+			if serr != nil {
+				f.checkGone(serr)
+			}
+			if serr == nil && !rinfo.IsDir() {
+				sp, _ := os.Create(lp)
+				if sp != nil {
+					sp.Truncate(rinfo.Size())
+					sp.Close()
+					os.Chtimes(lp, rinfo.ModTime(), rinfo.ModTime())
+				}
+				f.mu.Lock()
+				f.sizeHint[v] = rinfo.Size()
+				f.pending[v] = true
+				f.mu.Unlock()
+			}
+		}
+	}
 	// go-nfs CREATE passes O_EXCL (exclusive create). Our local file is a
 	// mirror that already exists; honoring O_EXCL would fail every overwrite
 	// with EEXIST. Strip it and add O_CREATE only for actual write opens.
